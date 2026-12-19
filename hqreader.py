@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt, QPointF, QRectF
 
 REPO, WEIGHTS = "kitsumed/yolov8m_seg-speech-bubble", "model.pt"
 CACHE = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "hqreader")
+ZOOM = 1.6  # quanto o balão cresce em relação ao tamanho que já tem na tela
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff")
 RAR_MSG = ("Para abrir .cbr/.rar é preciso o UnRAR ou 7-Zip.\n"
            "Instale o 7-Zip (https://7-zip.org) ou converta o arquivo para .cbz.")
@@ -83,7 +84,7 @@ class Source:
 class Cache:
     def __init__(self, key):
         os.makedirs(CACHE, exist_ok=True)
-        self.f, self.lock = os.path.join(CACHE, key + ".json"), threading.Lock()
+        self.f, self.lock = os.path.join(CACHE, key + ".v2.json"), threading.Lock()
         try:
             with open(self.f, encoding="utf8") as fh:
                 self.d = json.load(fh)
@@ -144,7 +145,26 @@ def _same(p, q):
     return i / (aa + ab - i) > .5 or i / min(aa, ab) > .8
 
 
-def detect(bgr, conf=0.1):
+def is_balloon(bgr, p):
+    """Filtra falsos positivos: balão tem interior claro, pouco saturado e com texto escuro."""
+    x0, y0, x1, y1 = (int(v) for v in _bbox(p))
+    if x1 - x0 < 12 or y1 - y0 < 12:
+        return False
+    crop = bgr[y0:y1 + 1, x0:x1 + 1]
+    m = np.zeros(crop.shape[:2], np.uint8)
+    cv2.fillPoly(m, [np.round(np.asarray(p) - (x0, y0)).astype(np.int32)], 255)
+    m = cv2.erode(m, np.ones((5, 5), np.uint8))  # ignora o contorno
+    if m.sum() == 0:
+        return False
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[m > 0]
+    v, s = hsv[:, 2].astype(int), hsv[:, 1].astype(int)
+    bright = v > 175
+    dark = (v < 100).mean()
+    # saturação tolerante: papel antigo/amarelado fica ~80-100; pele/objetos coloridos passam disso
+    return bright.mean() > .5 and np.median(s[bright]) < 115 and .01 < dark < .4
+
+
+def detect(bgr, conf=0.25):
     """Polígonos [[x,y],...] (coords da imagem original). Passa na página inteira e em
     2 metades sobrepostas (o modelo perde balões em páginas grandes); duplicatas são fundidas."""
     h, w = bgr.shape[:2]
@@ -162,6 +182,8 @@ def detect(bgr, conf=0.1):
             if len(p) < 3:
                 continue
             p = np.round(np.asarray(p) + (x0, y0), 1)
+            if not is_balloon(bgr, p):
+                continue
             for k, q in enumerate(out):
                 if _same(p, q):
                     if cv2.contourArea(p.astype(np.float32)) > cv2.contourArea(np.asarray(q, np.float32)):
@@ -399,12 +421,15 @@ class Viewer(QtWidgets.QWidget):
         e = ease(self.t) if self.anim.state() == QtCore.QAbstractAnimation.Running else 1.0
         q, (ox, oy) = self.cut
         poly = self.polys[self.order[self.bi]]
-        p.fillRect(self.rect(), QtGui.QColor(0, 0, 0, int(215 * e)))
-        # retângulo de origem (na página) e destino (centrado, ~80%)
+        p.fillRect(self.rect(), QtGui.QColor(0, 0, 0, int(150 * e)))
+        # zoom leve (ZOOM x o tamanho na tela), no próprio lugar do balão, sem sair da janela
         src = QRectF(pr.x() + ox * s, pr.y() + oy * s, q.width() * s, q.height() * s)
-        k = min(self.width() * .8 / q.width(), self.height() * .8 / q.height(), 5.0)
+        W, H = self.width(), self.height()
+        k = min(s * ZOOM, W * .9 / q.width(), H * .9 / q.height())
         dst = QRectF(0, 0, q.width() * k, q.height() * k)
-        dst.moveCenter(QPointF(self.width() / 2, self.height() / 2))
+        c = src.center()
+        dst.moveCenter(QPointF(min(max(c.x(), dst.width() / 2), W - dst.width() / 2),
+                               min(max(c.y(), dst.height() / 2), H - dst.height() / 2)))
         cur = QRectF(*(a + (b - a) * e for a, b in zip((src.x(), src.y(), src.width(), src.height()),
                                                        (dst.x(), dst.y(), dst.width(), dst.height()))))
         sc = cur.width() / q.width()
